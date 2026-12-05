@@ -436,8 +436,11 @@ static int tratar(int st, int a, int b) {
                 canalCc30[ch].store(b & 0x7F, std::memory_order_relaxed);
                 ccMudou |= (1 << ch);
             } else if (a == 31) {
-                canalCc31[ch].store(b & 0x7F, std::memory_order_relaxed);
-                atualizarHpfCanal(synth, ch, b & 0x7F);
+                const int valor = b & 0x7F;
+                const int anterior = canalCc31[ch].exchange(valor, std::memory_order_relaxed);
+                // Controladores podem repetir o mesmo valor em todo pacote. Não reinicia
+                // a rampa interna do IIR se o cutoff não mudou (especialmente no zero).
+                if (anterior != valor) atualizarHpfCanal(synth, ch, valor);
                 ccMudou |= (1 << ch);
             } else if (a == 91) {
                 const int envio = b & 0x7F;
@@ -447,10 +450,12 @@ static int tratar(int st, int a, int b) {
                 // tomaria o lock do sintetizador à toa no caminho da nota.
                 ccMudou |= (1 << ch);
             } else if (a == 121) {
+                const int cc31Anterior = canalCc31[ch].load(std::memory_order_relaxed);
                 syncCcCanal(synth, ch);
                 // Reset All Controllers também recalcula os moduladores do SoundFont;
                 // sincroniza o HPF do app com o valor de CC 31 que restou no FluidSynth.
-                atualizarHpfCanal(synth, ch, canalCc31[ch].load(std::memory_order_relaxed));
+                const int cc31Atual = canalCc31[ch].load(std::memory_order_relaxed);
+                if (cc31Anterior != cc31Atual) atualizarHpfCanal(synth, ch, cc31Atual);
                 atualizarReverbGlobal(synth);
                 ccMudou |= (1 << ch);
             }
