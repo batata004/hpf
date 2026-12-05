@@ -2,14 +2,19 @@
 #include <jni.h>
 #include <fluidsynth.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 static std::shared_mutex synthMtx;
@@ -26,6 +31,18 @@ static std::atomic<bool> reverbGlobalPermitido{true};
 static std::atomic<int> canalCc29[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
 static std::atomic<int> canalCc30[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
 static std::atomic<int> canalCc31[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+// Um único worker conclui transições para bypass após o cutoff estabilizar. O estado
+// abaixo é protegido por hpfScheduleMtx; synthMtx é sempre adquirido antes dele.
+static std::mutex hpfScheduleMtx;
+static std::condition_variable hpfScheduleCv;
+static std::array<bool, 16> hpfBypassPendente{};
+static std::array<bool, 16> hpfAtivo{};
+static std::array<uint64_t, 16> hpfGeracao{};
+static std::array<std::chrono::steady_clock::time_point, 16> hpfPrazo{};
+static uint64_t hpfSynthGeracao = 0;
+static bool hpfWorkerParar = false;
+static bool hpfWorkerIniciado = false;
+static std::thread hpfWorker;
 static std::mutex midiParserMtx;
 static uint8_t midiRunningStatus = 0;
 static uint8_t midiData[2] = {0, 0};
@@ -50,6 +67,84 @@ static void atualizarReverbGlobal(fluid_synth_t* s) {
     fluid_synth_reverb_on(s, -1, reverbGlobalPermitido.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
+static void pararWorkerHpf() {
+    {
+        std::lock_guard<std::mutex> l(hpfScheduleMtx);
+        hpfWorkerParar = true;
+    }
+    hpfScheduleCv.notify_all();
+    if (hpfWorker.joinable()) hpfWorker.join();
+}
+
+static void loopWorkerHpf() {
+    using Clock = std::chrono::steady_clock;
+    struct Expirado { int canal; uint64_t geracao; uint64_t synthGeracao; };
+    for (;;) {
+        std::array<Expirado, 16> expirados{};
+        size_t qtdExpirados = 0;
+        {
+            std::unique_lock<std::mutex> l(hpfScheduleMtx);
+            hpfScheduleCv.wait(l, [] {
+                if (hpfWorkerParar) return true;
+                for (bool p : hpfBypassPendente) if (p) return true;
+                return false;
+            });
+            if (hpfWorkerParar) return;
+
+            auto proximo = Clock::time_point::max();
+            for (int i = 0; i < 16; ++i)
+                if (hpfBypassPendente[i]) proximo = std::min(proximo, hpfPrazo[i]);
+            if (hpfScheduleCv.wait_until(l, proximo) != std::cv_status::timeout) continue;
+
+            const auto agora = Clock::now();
+            for (int i = 0; i < 16; ++i) {
+                if (hpfBypassPendente[i] && hpfPrazo[i] <= agora)
+                    expirados[qtdExpirados++] = {i, hpfGeracao[i], hpfSynthGeracao};
+            }
+        }
+
+        for (size_t i = 0; i < qtdExpirados; ++i) {
+            // Ordem de locks consistente com o caminho MIDI: synthMtx antes do estado do agendador.
+            std::shared_lock<std::shared_mutex> synthLock(synthMtx);
+            std::lock_guard<std::mutex> scheduleLock(hpfScheduleMtx);
+            const auto job = expirados[i];
+            const int ch = job.canal;
+            if (!synth || job.synthGeracao != hpfSynthGeracao ||
+                !hpfBypassPendente[ch] || hpfGeracao[ch] != job.geracao ||
+                hpfPrazo[ch] > Clock::now()) continue;
+
+            // O filtro já passou pelo cutoff mínimo; agora o Q_ZERO_OFF faz bypass real.
+            fluid_synth_set_gen(synth, ch, GEN_CUSTOM_FILTERQ, 0.0f);
+            hpfBypassPendente[ch] = false;
+            hpfAtivo[ch] = false;
+        }
+    }
+}
+
+static void iniciarWorkerHpf() {
+    std::lock_guard<std::mutex> l(hpfScheduleMtx);
+    if (hpfWorkerIniciado) return;
+    hpfWorkerParar = false;
+    try {
+        hpfWorker = std::thread(loopWorkerHpf);
+        hpfWorkerIniciado = true;
+        std::atexit(pararWorkerHpf);
+    } catch (...) {
+        hpfWorkerIniciado = false;
+    }
+}
+
+static void resetarAgendadorHpfParaSynthNovo() {
+    std::lock_guard<std::mutex> l(hpfScheduleMtx);
+    ++hpfSynthGeracao; // invalida qualquer bypass que aguardava o synth anterior
+    for (int i = 0; i < 16; ++i) {
+        ++hpfGeracao[i];
+        hpfBypassPendente[i] = false;
+        hpfAtivo[i] = false;
+    }
+    hpfScheduleCv.notify_one();
+}
+
 // CC 31 controla o HPF customizado do FluidSynth por canal. O tipo do filtro é
 // global, mas Q_ZERO_OFF mantém-no desligado nos canais sem CC 31 (Q = 0).
 // CC 1..127 mapeiam logaritmicamente do menor cutoff do IIR a 1000 Hz.
@@ -57,12 +152,22 @@ static void atualizarHpfCanal(fluid_synth_t* s, int ch, int valor) {
     if (!s || ch < 0 || ch > 15) return;
     const int cc = std::clamp(valor, 0, 127);
     // O IIR do FluidSynth limita a frequência mínima a 1500 cents (~19,45 Hz).
-    // Ao desligar, desce primeiro até esse limite; o FluidSynth interpola a mudança
-    // junto com Q, reduzindo o salto quando o estágio passa a bypass.
     constexpr float CUTOFF_MIN_CENTS = 1500.0f;
+    std::lock_guard<std::mutex> l(hpfScheduleMtx);
+    ++hpfGeracao[ch];
+    hpfBypassPendente[ch] = false;
     if (cc == 0) {
+        if (!hpfAtivo[ch]) return; // já está em bypass: zero significa áudio cru
         fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERFC, CUTOFF_MIN_CENTS);
-        fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERQ, 0.0f);
+        if (!hpfWorkerIniciado) {
+            fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERQ, 0.0f);
+            hpfAtivo[ch] = false;
+            return;
+        }
+        // Mantém o Q Butterworth enquanto o cutoff desce; depois o worker aplica bypass real.
+        hpfBypassPendente[ch] = true;
+        hpfPrazo[ch] = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+        hpfScheduleCv.notify_one();
         return;
     }
     const double hzMin = 8.176 * std::pow(2.0, CUTOFF_MIN_CENTS / 1200.0);
@@ -70,6 +175,7 @@ static void atualizarHpfCanal(fluid_synth_t* s, int ch, int valor) {
     const float cents = (float)(1200.0 * std::log2(hz / 8.176));
     fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERFC, cents);
     fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERQ, 0.70710678f); // resposta Butterworth
+    hpfAtivo[ch] = true;
 }
 static inline int tipoMidi(int status) {
     switch (status & 0xF0) {
@@ -119,6 +225,7 @@ static bool sysexDeReset(const std::vector<uint8_t>& d) {
 }
 
 static void criarSynthLocked(jint taxa, jint polifonia, jint nucleosCpu, jint interpolacao) {
+    resetarAgendadorHpfParaSynthNovo();
     midiRunningStatus = 0;
     midiDataCount = 0;
     midiInSysEx = false;
@@ -157,6 +264,7 @@ static void criarSynthLocked(jint taxa, jint polifonia, jint nucleosCpu, jint in
         }
         syncTodosCc(synth);
         atualizarReverbGlobal(synth);
+        iniciarWorkerHpf();
     } else {
         delete_fluid_settings(settings);
         settings = nullptr;
@@ -450,12 +558,10 @@ static int tratar(int st, int a, int b) {
                 // tomaria o lock do sintetizador à toa no caminho da nota.
                 ccMudou |= (1 << ch);
             } else if (a == 121) {
-                const int cc31Anterior = canalCc31[ch].load(std::memory_order_relaxed);
                 syncCcCanal(synth, ch);
                 // Reset All Controllers também recalcula os moduladores do SoundFont;
-                // sincroniza o HPF do app com o valor de CC 31 que restou no FluidSynth.
-                const int cc31Atual = canalCc31[ch].load(std::memory_order_relaxed);
-                if (cc31Anterior != cc31Atual) atualizarHpfCanal(synth, ch, cc31Atual);
+                // reaplica o HPF ao valor de CC 31 que restou no FluidSynth.
+                atualizarHpfCanal(synth, ch, canalCc31[ch].load(std::memory_order_relaxed));
                 atualizarReverbGlobal(synth);
                 ccMudou |= (1 << ch);
             }
