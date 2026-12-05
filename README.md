@@ -118,11 +118,3 @@ Sem mudança de comportamento no áudio: o app continua abrindo sempre com os pa
 - **Código**: `Preset.nomeLower`/`codigo` (sem uso), checagem de API < 26 (minSdk já é 26) e callbacks vazios removidos;
   padrões de desempenho centralizados em constantes; `MainActivity.kt` dividido em um arquivo por cartão.
 - **Tela**: aviso em roxo no topo de "Desempenho e latência" explicando que o driver Oboe ignora tamanho e quantidade de buffers.
-
-## HPF por canal via CC31
-
-O CC31 controla o HPF customizado por canal. O desligamento usa uma rampa e espera o canal ficar sem vozes para
-evitar o estalo e a mudança de timbre percebidos ao zerar o controle durante notas sustentadas. Durante essa espera,
-o filtro permanece no cutoff mínimo realizável pelo FluidSynth; portanto, CC31=0 não é bypass seco imediato até as
-vozes do canal terminarem. Histórico, faixa real de frequência, trade-offs e ressalva de concorrência estão em
-[`docs/HPF_CC31.md`](docs/HPF_CC31.md).
