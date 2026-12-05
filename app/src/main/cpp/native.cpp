@@ -52,15 +52,21 @@ static void atualizarReverbGlobal(fluid_synth_t* s) {
 
 // CC 31 controla o HPF customizado do FluidSynth por canal. O tipo do filtro é
 // global, mas Q_ZERO_OFF mantém-no desligado nos canais sem CC 31 (Q = 0).
-// CC 1..127 mapeiam logaritmicamente de ~1 Hz a 500 Hz.
+// CC 1..127 mapeiam logaritmicamente do menor cutoff do IIR a 1000 Hz.
 static void atualizarHpfCanal(fluid_synth_t* s, int ch, int valor) {
     if (!s || ch < 0 || ch > 15) return;
     const int cc = std::clamp(valor, 0, 127);
+    // O IIR do FluidSynth limita a frequência mínima a 1500 cents (~19,45 Hz).
+    // Ao desligar, desce primeiro até esse limite; o FluidSynth interpola a mudança
+    // junto com Q, reduzindo o salto quando o estágio passa a bypass.
+    constexpr float CUTOFF_MIN_CENTS = 1500.0f;
     if (cc == 0) {
+        fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERFC, CUTOFF_MIN_CENTS);
         fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERQ, 0.0f);
         return;
     }
-    const double hz = std::pow(500.0, (double)cc / 127.0); // 1.0 Hz -> 500 Hz
+    const double hzMin = 8.176 * std::pow(2.0, CUTOFF_MIN_CENTS / 1200.0);
+    const double hz = hzMin * std::pow(1000.0 / hzMin, (double)cc / 127.0);
     const float cents = (float)(1200.0 * std::log2(hz / 8.176));
     fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERFC, cents);
     fluid_synth_set_gen(s, ch, GEN_CUSTOM_FILTERQ, 0.70710678f); // resposta Butterworth
@@ -412,7 +418,9 @@ static int tratar(int st, int a, int b) {
             // CC0 do teclado não pode tirar o canal 10 do banco 128 (kit de bateria escolhido na tela)
             if (a == 0 && !(ch == 9 && canalBanco[9].load(std::memory_order_relaxed) == 128))
                 canalBanco[ch].store(b, std::memory_order_relaxed);
-            fluid_synth_cc(synth, ch, a, b);
+            // CC 31 é reservado pelo app para o HPF. Não o encaminha ao FluidSynth,
+            // onde também atua como Data Entry LSB e pode alterar um NRPN selecionado.
+            if (a != 31) fluid_synth_cc(synth, ch, a, b);
             if (a == 7) {
                 canalVolume[ch].store(b & 0x7F, std::memory_order_relaxed);
                 ccMudou |= (1 << ch);
