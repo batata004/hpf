@@ -85,11 +85,17 @@ static inline int tipoMidi(int status) {
 
 static void syncCcCanal(fluid_synth_t* s, int ch) {
     if (!s || ch < 0 || ch > 15) return;
-    int v = 100, r = 0;
+    int v = 100, r = 0, c29 = 0, c30 = 0, c31 = 0;
     fluid_synth_get_cc(s, ch, 7, &v);
     fluid_synth_get_cc(s, ch, 91, &r);
+    fluid_synth_get_cc(s, ch, 29, &c29);
+    fluid_synth_get_cc(s, ch, 30, &c30);
+    fluid_synth_get_cc(s, ch, 31, &c31);
     canalVolume[ch].store(v, std::memory_order_relaxed);
     canalReverb[ch].store(r, std::memory_order_relaxed);
+    canalCc29[ch].store(c29, std::memory_order_relaxed);
+    canalCc30[ch].store(c30, std::memory_order_relaxed);
+    canalCc31[ch].store(c31, std::memory_order_relaxed);
 }
 
 static void syncTodosCc(fluid_synth_t* s) {
@@ -418,9 +424,8 @@ static int tratar(int st, int a, int b) {
             // CC0 do teclado não pode tirar o canal 10 do banco 128 (kit de bateria escolhido na tela)
             if (a == 0 && !(ch == 9 && canalBanco[9].load(std::memory_order_relaxed) == 128))
                 canalBanco[ch].store(b, std::memory_order_relaxed);
-            // CC 31 é reservado pelo app para o HPF. Não o encaminha ao FluidSynth,
-            // onde também atua como Data Entry LSB e pode alterar um NRPN selecionado.
-            if (a != 31) fluid_synth_cc(synth, ch, a, b);
+            // CC 31 é indefinido no padrão MIDI e pode ser usado por moduladores do SoundFont.
+            fluid_synth_cc(synth, ch, a, b);
             if (a == 7) {
                 canalVolume[ch].store(b & 0x7F, std::memory_order_relaxed);
                 ccMudou |= (1 << ch);
@@ -443,6 +448,9 @@ static int tratar(int st, int a, int b) {
                 ccMudou |= (1 << ch);
             } else if (a == 121) {
                 syncCcCanal(synth, ch);
+                // Reset All Controllers também recalcula os moduladores do SoundFont;
+                // sincroniza o HPF do app com o valor de CC 31 que restou no FluidSynth.
+                atualizarHpfCanal(synth, ch, canalCc31[ch].load(std::memory_order_relaxed));
                 atualizarReverbGlobal(synth);
                 ccMudou |= (1 << ch);
             }
